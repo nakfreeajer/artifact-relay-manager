@@ -91,3 +91,18 @@ END MANDATORY BOOTSTRAP
 After one support-only or blocker milestone without demonstrated CORE progress, do not automatically propose a second consecutive support-only milestone. Continue only when that work is inside a previously Human-approved finite batch with documented limits, expected outcome, fallback, and terminal stop. Preserve every stricter existing stop and all historical records: support STOP remains `TRIGGERED`, exact streak/count remains `UNCERTAIN`, and the five-milestone CORE checkpoint remains `OVERDUE`. Do not reset, reconcile by assumption, or claim these findings cleared. D03 limits remain in force. Human alone may revise the Objective Lock.
 
 These AMO v5 controls add to this file; they do not remove or weaken its existing v4.8 preflight, D03 repair/iteration limits, D18 manual-start boundary, D20/D21 live-provider approval gates, D26 publication restrictions, D27 90-day ACK metadata retention and unresolved-pending preservation, authentication/state safety, protected-area rules, or historical STOP/checkpoint instructions. D27 remains frozen and unqualified unless a separately authorized scope explicitly permits qualification.
+
+
+## AMO v5.2 governance adoption - 2026-12-03
+
+- Human-authorized finite documentation-only exception. ARM-OBJ-001 v1.0 remains unchanged.
+- Normative authority: https://docs.google.com/document/d/147srnJS_5QpxofyG_TkmpSfCBuSxskRZEnsjniNG3Ss/edit
+- OS-29: GitHub-first authority for accepted implementation, technical documentation and recoverable evidence. Verify exact repository, ref, accepted SHA, visibility and canonical records.
+- OS-30: Preserve material candidate outcomes, including failed and blocked work, with revision, validation, disposition and verified off-machine recovery.
+- OS-31: Finite explicit publication grants, sensitive-content review, remote SHA and ancestry verification. Acceptance alone grants no push permission.
+- OS-32: Preserve portable evidence, necessary executable discoveries, fixtures, dependency pins and verified restricted artifact references. Never publish private raw evidence or credentials.
+- OS-33: Maintain designated checkouts and registered worktrees. Classify tracked, untracked and relevant ignored assets. No destructive cleanup without authorization and verified preservation.
+- OS-34: Verify revision, environment, branch ownership and durable handoff before machine transfers. No uncontrolled concurrent mutations or shared active sessions. Provision credentials independently.
+- OS-35: Independently qualify isolated clean clones using pinned dependencies, approved offline tests and reconstructable project state.
+- OS-36: Resolve durable asset closure obligations before dependent successors. Missing authority or evidence requires HOLD with owner, next action and deadline. Curation NONE does not waive preservation.
+- Historical STOP remains TRIGGERED, count UNCERTAIN, CORE checkpoint OVERDUE, M02.1D PARKED and D27 FROZEN. D03, D18, D20, D21 and D26 remain binding. No live operation, credential access, commit, push, charter integration or successor milestone is authorized. Q52-01 through Q52-08 qualification remains pending.

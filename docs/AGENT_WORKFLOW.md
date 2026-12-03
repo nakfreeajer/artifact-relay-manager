@@ -33,3 +33,8 @@ One bounded milestone at a time. New ideas do not automatically expand active im
 
 ## Evidence rule
 Executor claims are not acceptance. Preserve exact hashes, byte lengths, repository identity and validation evidence.
+
+
+## AMO v5.2 operating contract
+
+Apply the Human-approved AMO v5.2 adoption in AGENTS.md. Extend existing milestone records with repository authority, candidate preservation, bounded publication grants, portable evidence, workspace disposition and asset closure. Independently verify these obligations before dependent successors. Preserve the historical STOP and all ARM-specific approval gates. Full prompts and reports remain in Drive; GitHub is primary for accepted implementation and technical evidence. ARM remains metadata-only transport infrastructure, not a workflow authority. Manual enforcement applies until Q52 qualification is verified.
