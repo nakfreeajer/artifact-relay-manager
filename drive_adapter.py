@@ -86,14 +86,23 @@ class DriveClient:
                 raise DriveError("test API base must specify a valid port") from exc
             self.base_url = base_url.rstrip("/")
 
-    def request(self, resource: str, params: dict[str, str], limit: int) -> bytes:
-        url = self.base_url + "/" + resource.lstrip("/")
+    def request(self, resource: str, params: dict[str, str], limit: int, *,
+                method: str = "GET", data: bytes | None = None,
+                content_type: str | None = None) -> bytes:
+        if resource.startswith("upload/"):
+            origin = self.base_url.rsplit("/drive/v3", 1)[0]
+            url = origin + "/" + resource
+        else:
+            url = self.base_url + "/" + resource.lstrip("/")
         if params:
             url += "?" + urllib.parse.urlencode(params)
-        request = urllib.request.Request(url, headers={
+        headers = {
             "Authorization": "Bearer " + self.token,
             "Accept": "application/json",
-        })
+        }
+        if content_type is not None:
+            headers["Content-Type"] = content_type
+        request = urllib.request.Request(url, data=data, headers=headers, method=method)
         try:
             with urllib.request.urlopen(request, timeout=15) as response:
                 data = response.read(limit + 1)
