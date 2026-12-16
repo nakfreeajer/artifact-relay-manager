@@ -58,9 +58,18 @@ class ForegroundMonitor:
                 raise ProjectRegistryError("paused project does not match registry")
             paused_ids = set(paused_project_ids)
         enabled_ids = [project["projectId"] for project in enabled if project["projectId"] not in paused_ids]
+        retention = None
+        retention_error = None
+        try:
+            retention = self.sender.maintain_retention()
+        except (NotificationError, ProjectRegistryError) as exc:
+            retention_error = type(exc).__name__
+
         detection = {"result": "SKIPPED_NO_ENABLED_PROJECTS", "newEvents": []}
         observation_error = None
-        if enabled_ids:
+        if retention_error:
+            detection["result"] = "DEGRADED_RETENTION"
+        elif enabled_ids:
             try:
                 detection = self.detector.scan(self.provider, project_ids=enabled_ids)
             except Exception as exc:
@@ -71,8 +80,8 @@ class ForegroundMonitor:
                 detection["result"] = "DEGRADED_ATOMIC_SCAN"
 
         delivery = None
-        delivery_error = None
-        if enabled_ids:
+        delivery_error = retention_error
+        if enabled_ids and not retention_error:
             try:
                 # Previously persisted work can still progress if an unpaused scan fails.
                 # Paused projects are excluded from both new scans and every delivery attempt.
@@ -95,6 +104,8 @@ class ForegroundMonitor:
                 status = "DISABLED_NOT_POLLED"
             elif project["projectId"] in paused_ids:
                 status = "PAUSED_NOT_POLLED"
+            elif retention_error:
+                status = "DEGRADED_RETENTION"
             elif observation_error:
                 status = "DEGRADED_ATOMIC_SCAN"
             else:
@@ -113,6 +124,8 @@ class ForegroundMonitor:
             "events": events,
             "delivery": delivery,
             "deliveryErrorClass": delivery_error,
+            "retention": retention,
+            "retentionErrorClass": retention_error,
             "nextDelaySeconds": delay,
         }
 

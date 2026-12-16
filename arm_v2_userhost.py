@@ -24,6 +24,7 @@ import time
 from datetime import datetime, timezone
 from urllib.parse import urlsplit
 
+from arm_notification import NotificationError
 from arm_foreground import ForegroundMonitor
 from arm_pause_state import PauseStateError, PauseStateStore, public_pause_state
 from drive_change_detector import DetectionError
@@ -45,8 +46,9 @@ MAX_STOP_SECONDS = 60
 MAX_RECENT_PROJECTS = 100
 _SAFE_CYCLE_STATUS = {"OK", "DEGRADED"}
 _SAFE_OBSERVATION = {"SCANNED", "SKIPPED_NO_ENABLED_PROJECTS", "SKIPPED_PAUSED_PROJECTS",
-                     "DEGRADED_ATOMIC_SCAN"}
-_SAFE_PROJECT_STATUS = {"OBSERVED", "DISABLED_NOT_POLLED", "PAUSED_NOT_POLLED", "DEGRADED_ATOMIC_SCAN"}
+                     "DEGRADED_ATOMIC_SCAN", "DEGRADED_RETENTION"}
+_SAFE_PROJECT_STATUS = {"OBSERVED", "DISABLED_NOT_POLLED", "PAUSED_NOT_POLLED",
+                        "DEGRADED_ATOMIC_SCAN", "DEGRADED_RETENTION"}
 
 
 def _pairs(pairs):
@@ -398,6 +400,13 @@ def _safe_cycle(record: dict) -> dict:
         safe["observationErrorClass"] = record["observationErrorClass"][:80]
     if isinstance(record.get("deliveryErrorClass"), str):
         safe["deliveryErrorClass"] = record["deliveryErrorClass"][:80]
+    if isinstance(record.get("retentionErrorClass"), str):
+        safe["retentionErrorClass"] = record["retentionErrorClass"][:80]
+    retention = record.get("retention")
+    if isinstance(retention, dict):
+        retired = retention.get("retired")
+        if type(retired) is int and 0 <= retired <= 2**31 - 1:
+            safe["retention"] = {"retired": retired}
     return safe
 
 
@@ -450,7 +459,24 @@ def _pause_recent(cycle: int, registry: dict, pause_state: dict) -> dict:
             "deliveryErrorClass": None, "nextDelaySeconds": None}
 
 
+def _paused_idle_retention_cycle(monitor: ForegroundMonitor, cycle: int,
+                                 registry: dict, pause_state: dict) -> tuple[dict, str]:
+    """Run only ledger maintenance in the worker's no-poll/no-send idle path."""
+    recent = _pause_recent(cycle, registry, pause_state)
+    try:
+        recent["retention"] = monitor.sender.maintain_retention()
+        return recent, "PAUSED"
+    except (NotificationError, ProjectRegistryError) as exc:
+        error_class = type(exc).__name__
+        recent["status"] = "DEGRADED"
+        recent["deliveryErrorClass"] = error_class
+        recent["retentionErrorClass"] = error_class
+        return recent, "DEGRADED"
+
+
 def _heartbeat_state(registry: dict, pause_state: dict, recent: dict) -> str:
+    if recent.get("status") == "DEGRADED":
+        return "DEGRADED"
     if _effective_pause_state(registry, pause_state):
         return "PAUSED"
     return "DEGRADED" if recent.get("status") == "DEGRADED" else "RUNNING"
@@ -567,8 +593,8 @@ def _worker(config_path: Path) -> int:
                             if project_id not in set(pause_state["pausedProjectIds"])]
             paused_idle = pause_state["globalPaused"] or bool(enabled_ids) and not unpaused_ids
             if paused_idle:
-                recent = _safe_cycle(_pause_recent(cycle, registry, pause_state))
-                state = "PAUSED"
+                recent, state = _paused_idle_retention_cycle(monitor, cycle, registry, pause_state)
+                recent = _safe_cycle(recent)
                 delay = min(config.interval_seconds, 5)
             else:
                 cycle += 1

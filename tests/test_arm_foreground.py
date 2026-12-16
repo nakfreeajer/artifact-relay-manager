@@ -7,9 +7,11 @@ from pathlib import Path
 
 from arm_foreground import ForegroundMonitor
 from drive_change_detector import FixtureProvider
+from arm_notification import ACK_RETENTION_SECONDS
 from project_folder_config import FakeDriveProvider
 from project_registry import ProjectRegistry, ProjectRegistryError
 from tests.mock_apo import SimulatedApo
+from arm_v2_userhost import _heartbeat_state, _paused_idle_retention_cycle
 
 
 KEYS = {"test:project-a": b"offline-project-a-key-32-bytes!!",
@@ -310,6 +312,158 @@ class ForegroundMonitorTests(unittest.TestCase):
         resumed = self.monitor(provider).cycle(1)
         self.assertEqual(resumed["events"], [])
         self.assertGreaterEqual(json.loads(self.detector_path.read_text(encoding="utf-8"))["folders"].__len__(), 4)
+
+    def test_retired_ack_stays_deduplicated_after_detector_rescan_and_monitor_restart(self):
+        provider = SequenceProvider([snapshots(), snapshots(arrivals=True), snapshots(arrivals=True)])
+        monitor = self.monitor(provider)
+        self.assertEqual(monitor.cycle(1)["events"], [])
+        provider.index = 1
+        self.assertEqual(monitor.cycle(2)["events"], [])
+        provider.index = 2
+        delivered = monitor.cycle(3)
+        event_ids = {event["eventId"] for event in delivered["events"]}
+        self.assertEqual(len(event_ids), 2)
+        self.assertEqual(delivered["delivery"]["ackedThisRun"], 2)
+        request_counts = (self.apo_a.request_count, self.apo_b.request_count)
+
+        self.clock.advance(ACK_RETENTION_SECONDS)
+        restarted_provider = SequenceProvider([snapshots(arrivals=True)])
+        restarted = self.monitor(restarted_provider).cycle(4)
+        self.assertEqual(restarted["events"], [])
+        self.assertEqual(restarted["delivery"]["deduplicated"], 2)
+        self.assertEqual(restarted["delivery"]["acked"], 2)
+        self.assertEqual((self.apo_a.request_count, self.apo_b.request_count), request_counts)
+        ledger = json.loads(self.ledger_path.read_text(encoding="utf-8"))
+        self.assertEqual({event_id for event_id, entry in ledger["entries"].items()
+                          if entry["status"] == "RETIRED_ACK"}, event_ids)
+        detector = json.loads(self.detector_path.read_text(encoding="utf-8"))
+        self.assertTrue(event_ids.issubset({event["eventId"] for event in detector["events"]}))
+
+    def test_all_disabled_manual_restart_catches_up_before_any_provider_or_delivery(self):
+        provider = SequenceProvider([snapshots(), snapshots(arrivals=True), snapshots(arrivals=True),
+                                     snapshots(arrivals=True)])
+        monitor = self.monitor(provider)
+        monitor.cycle(1)
+        provider.index = 1
+        monitor.cycle(2)
+        provider.index = 2
+        delivered = monitor.cycle(3)
+        event_ids = {event["eventId"] for event in delivered["events"]}
+        self.assertEqual(len(event_ids), 2)
+        request_counts = (self.apo_a.request_count, self.apo_b.request_count)
+
+        registry = json.loads(self.registry_path.read_text(encoding="utf-8"))
+        registry["folderProjects"] = [dict(project, enabled=False) for project in registry["folderProjects"]]
+        self.registry_path.write_text(json.dumps(registry), encoding="utf-8")
+        self.clock.advance(ACK_RETENTION_SECONDS)
+        calls_before = len(provider.calls)
+        restarted = self.monitor(provider).cycle(4)
+
+        self.assertEqual(restarted["retention"], {"retired": 2})
+        self.assertEqual(restarted["delivery"], None)
+        self.assertEqual(len(provider.calls), calls_before)
+        self.assertEqual((self.apo_a.request_count, self.apo_b.request_count), request_counts)
+        ledger = json.loads(self.ledger_path.read_text(encoding="utf-8"))
+        self.assertTrue(all(ledger["entries"][event_id]["status"] == "RETIRED_ACK"
+                            for event_id in event_ids))
+
+    def test_all_projects_paused_cycle_maintains_without_polling_or_delivery(self):
+        provider = SequenceProvider([snapshots(), snapshots(arrivals=True), snapshots(arrivals=True)])
+        monitor = self.monitor(provider)
+        monitor.cycle(1)
+        provider.index = 1
+        monitor.cycle(2)
+        provider.index = 2
+        delivered = monitor.cycle(3)
+        event_ids = {event["eventId"] for event in delivered["events"]}
+        self.assertEqual(len(event_ids), 2)
+        self.clock.advance(ACK_RETENTION_SECONDS)
+        calls_before = len(provider.calls)
+        requests_before = (self.apo_a.request_count, self.apo_b.request_count)
+
+        paused = monitor.cycle(4, paused_project_ids=["project-a", "project-b"])
+
+        self.assertEqual(paused["retention"], {"retired": 2})
+        self.assertEqual(paused["delivery"], None)
+        self.assertEqual(len(provider.calls), calls_before)
+        self.assertEqual((self.apo_a.request_count, self.apo_b.request_count), requests_before)
+        self.assertTrue(all(item["status"] == "PAUSED_NOT_POLLED" for item in paused["projects"]))
+
+    def test_paused_worker_idle_path_runs_maintenance_without_poll_or_send(self):
+        provider = SequenceProvider([snapshots(), snapshots(arrivals=True), snapshots(arrivals=True)])
+        monitor = self.monitor(provider)
+        monitor.cycle(1)
+        provider.index = 1
+        monitor.cycle(2)
+        provider.index = 2
+        delivered = monitor.cycle(3)
+        event_ids = {event["eventId"] for event in delivered["events"]}
+        self.assertEqual(len(event_ids), 2)
+        self.clock.advance(ACK_RETENTION_SECONDS)
+        calls_before = len(provider.calls)
+        requests_before = (self.apo_a.request_count, self.apo_b.request_count)
+        registry = self.registry.load()
+        pause_state = {"globalPaused": True, "pausedProjectIds": [], "pendingRequest": None,
+                       "lastAppliedRequest": None}
+
+        recent, worker_state = _paused_idle_retention_cycle(monitor, 3, registry, pause_state)
+
+        self.assertEqual(worker_state, "PAUSED")
+        self.assertEqual(recent["retention"], {"retired": 2})
+        self.assertEqual(_heartbeat_state(registry, pause_state, recent), "PAUSED")
+        self.assertEqual(len(provider.calls), calls_before)
+        self.assertEqual((self.apo_a.request_count, self.apo_b.request_count), requests_before)
+        self.assertTrue(all(json.loads(self.ledger_path.read_text(encoding="utf-8"))["entries"][event_id]["status"]
+                            == "RETIRED_ACK" for event_id in event_ids))
+
+    def test_paused_worker_retention_failure_reports_degraded_without_resuming(self):
+        provider = SequenceProvider([snapshots(), snapshots(arrivals=True), snapshots(arrivals=True)])
+        monitor = self.monitor(provider)
+        monitor.cycle(1)
+        provider.index = 1
+        monitor.cycle(2)
+        provider.index = 2
+        monitor.cycle(3)
+        self.clock.advance(ACK_RETENTION_SECONDS)
+        before = self.ledger_path.read_bytes()
+        requests_before = (self.apo_a.request_count, self.apo_b.request_count)
+        monitor.sender.secret_resolver = lambda _ref: None
+        registry = self.registry.load()
+        pause_state = {"globalPaused": True, "pausedProjectIds": [], "pendingRequest": None,
+                       "lastAppliedRequest": None}
+
+        recent, worker_state = _paused_idle_retention_cycle(monitor, 3, registry, pause_state)
+
+        self.assertEqual(worker_state, "DEGRADED")
+        self.assertEqual(_heartbeat_state(registry, pause_state, recent), "DEGRADED")
+        self.assertEqual(recent["retentionErrorClass"], "NotificationError")
+        self.assertEqual(self.ledger_path.read_bytes(), before)
+        self.assertEqual((self.apo_a.request_count, self.apo_b.request_count), requests_before)
+
+    def test_cycle_retention_failure_skips_all_provider_and_delivery_effects(self):
+        provider = SequenceProvider([snapshots(), snapshots(arrivals=True), snapshots(arrivals=True),
+                                     snapshots(arrivals=True)])
+        monitor = self.monitor(provider)
+        monitor.cycle(1)
+        provider.index = 1
+        monitor.cycle(2)
+        provider.index = 2
+        monitor.cycle(3)
+        self.clock.advance(ACK_RETENTION_SECONDS)
+        ledger_before = self.ledger_path.read_bytes()
+        calls_before = len(provider.calls)
+        requests_before = (self.apo_a.request_count, self.apo_b.request_count)
+        monitor.sender.secret_resolver = lambda _ref: None
+
+        failed = monitor.cycle(4)
+
+        self.assertEqual(failed["status"], "DEGRADED")
+        self.assertEqual(failed["observation"], "DEGRADED_RETENTION")
+        self.assertEqual(failed["retentionErrorClass"], "NotificationError")
+        self.assertEqual(failed["delivery"], None)
+        self.assertEqual(self.ledger_path.read_bytes(), ledger_before)
+        self.assertEqual(len(provider.calls), calls_before)
+        self.assertEqual((self.apo_a.request_count, self.apo_b.request_count), requests_before)
 
     def test_malformed_shared_registry_fails_before_provider_or_delivery(self):
         self.registry_path.write_text("{broken", encoding="utf-8")

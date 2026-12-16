@@ -26,8 +26,11 @@ from drive_change_detector import (
     _validate_state as _validate_detector_state,
 )
 from project_registry import ProjectRegistry, ProjectRegistryError
+from relay_userhost import SingleInstanceLock
 
-LEDGER_SCHEMA = 1
+LEDGER_SCHEMA = 2
+LEGACY_LEDGER_SCHEMA = 1
+ACK_RETENTION_SECONDS = 90 * 24 * 60 * 60
 MAX_RETRY_SECONDS = 300
 MAX_RESPONSE_BYTES = 8192
 EVENT_TYPES = {"PROMPT_CHANGED", "REPORT_CHANGED"}
@@ -39,6 +42,10 @@ ENTRY_KEYS = {
     "nextAttemptAt", "lastErrorClass", "firstSeenAt", "updatedAt", "receipt",
 }
 RECEIPT_KEYS = {"projectId", "eventId", "destination", "receivedAt", "signature"}
+RETIRED_ENTRY_KEYS = {
+    "eventId", "projectId", "destination", "status", "acknowledgedAt",
+    "ackSignature", "retirementSignature",
+}
 
 
 class NotificationError(ValueError):
@@ -79,6 +86,30 @@ def _utc_now(epoch: float) -> str:
     return datetime.fromtimestamp(epoch, timezone.utc).isoformat().replace("+00:00", "Z")
 
 
+def _acknowledged_at(entry):
+    value = entry["updatedAt"]
+    if (type(value) not in {int, float} or not math.isfinite(value) or value < 0
+            or value < entry["firstSeenAt"]):
+        raise NotificationError("invalid acknowledged timestamp")
+    received_at = entry["receipt"]["receivedAt"]
+    try:
+        parsed = datetime.fromisoformat(received_at.replace("Z", "+00:00"))
+        if parsed.tzinfo is None or parsed.utcoffset() != timezone.utc.utcoffset(parsed):
+            raise ValueError
+        if _utc_now(value) != received_at:
+            raise ValueError
+    except (AttributeError, OverflowError, OSError, ValueError):
+        raise NotificationError("invalid acknowledged timestamp") from None
+    return float(value)
+
+
+def _retirement_signature(secret, entry):
+    proof = {"purpose": "arm-retired-ack-v1", "eventId": entry["eventId"],
+             "projectId": entry["projectId"], "destination": entry["destination"],
+             "acknowledgedAt": entry["acknowledgedAt"], "ackSignature": entry["ackSignature"]}
+    return hmac.new(secret, _canonical_json(proof), hashlib.sha256).hexdigest()
+
+
 def _same_or_overlapping(path_a: Path, path_b: Path) -> bool:
     a = os.path.normcase(os.path.normpath(str(path_a)))
     b = os.path.normcase(os.path.normpath(str(path_b)))
@@ -90,22 +121,42 @@ class _NoRedirect(HTTPRedirectHandler):
         return None
 
 
-def _read_ledger(path: Path):
+def _read_ledger(path: Path, *, report_migration=False):
     if not path.exists():
-        return {"schemaVersion": LEDGER_SCHEMA, "entries": {}}
+        result = {"schemaVersion": LEDGER_SCHEMA, "entries": {}}
+        return (result, False) if report_migration else result
     try:
         value = json.loads(path.read_text(encoding="utf-8"), object_pairs_hook=_unique_pairs)
     except (OSError, UnicodeError, json.JSONDecodeError, ValueError):
         raise NotificationError("cannot read valid notification ledger") from None
-    return _validate_ledger(value)
+    value = _validate_ledger(value)
+    migrated = value["schemaVersion"] == LEGACY_LEDGER_SCHEMA
+    if migrated:
+        value = {"schemaVersion": LEDGER_SCHEMA, "entries": value["entries"]}
+    return (value, migrated) if report_migration else value
 
 
 def _validate_ledger(value):
     if (not isinstance(value, dict) or set(value) != {"schemaVersion", "entries"}
-            or type(value["schemaVersion"]) is not int or value["schemaVersion"] != LEDGER_SCHEMA
+            or type(value["schemaVersion"]) is not int
+            or value["schemaVersion"] not in {LEGACY_LEDGER_SCHEMA, LEDGER_SCHEMA}
             or not isinstance(value["entries"], dict)):
         raise NotificationError("invalid notification ledger")
+    schema = value["schemaVersion"]
     for event_id, entry in value["entries"].items():
+        if (schema == LEDGER_SCHEMA and isinstance(entry, dict)
+                and entry.get("status") == "RETIRED_ACK"):
+            if (set(entry) != RETIRED_ENTRY_KEYS or not isinstance(event_id, str)
+                    or entry["eventId"] != event_id or not isinstance(entry["projectId"], str)
+                    or not isinstance(entry["destination"], str)
+                    or type(entry["acknowledgedAt"]) not in {int, float}
+                    or not math.isfinite(entry["acknowledgedAt"]) or entry["acknowledgedAt"] < 0
+                    or not isinstance(entry["ackSignature"], str)
+                    or not re.fullmatch(r"[a-f0-9]{64}", entry["ackSignature"])
+                    or not isinstance(entry["retirementSignature"], str)
+                    or not re.fullmatch(r"[a-f0-9]{64}", entry["retirementSignature"])):
+                raise NotificationError("invalid notification ledger")
+            continue
         if (not isinstance(event_id, str) or not isinstance(entry, dict) or set(entry) != ENTRY_KEYS
                 or entry["eventId"] != event_id or not isinstance(entry["projectId"], str)
                 or not isinstance(entry["destination"], str) or not isinstance(entry["payload"], dict)
@@ -150,6 +201,7 @@ class NotificationSender:
         self.registry = ProjectRegistry(registry_path)
         self.detector_path = Path(detector_state_path).resolve()
         self.ledger_path = Path(ledger_path).resolve()
+        self.ledger_lock_path = Path(str(self.ledger_path) + ".lock")
         self.clock = clock
         self.writer = writer
         self.timeout_seconds = timeout_seconds
@@ -195,9 +247,21 @@ class NotificationSender:
             if source is None:
                 raise NotificationError("notification ledger references an unknown M03 event")
             event, project = source
+            if (entry["projectId"] != project["projectId"]
+                    or entry["destination"] != project["orchestratorEndpoint"]):
+                raise NotificationError("notification ledger identity or destination binding changed")
+            if entry["status"] == "RETIRED_ACK":
+                secret = self._resolve_secret(project)
+                proof = {"projectId": entry["projectId"], "eventId": entry["eventId"]}
+                expected_signature = hmac.new(secret, _canonical_json(proof), hashlib.sha256).hexdigest()
+                if not hmac.compare_digest(entry["ackSignature"], expected_signature):
+                    raise NotificationError("persisted receipt authentication failed")
+                if not hmac.compare_digest(entry["retirementSignature"],
+                                           _retirement_signature(secret, entry)):
+                    raise NotificationError("persisted retention marker authentication failed")
+                continue
             expected = _event_payload(event)
-            if (entry["projectId"] != project["projectId"] or entry["destination"] != project["orchestratorEndpoint"]
-                    or entry["payload"] != expected):
+            if entry["payload"] != expected:
                 raise NotificationError("notification ledger identity or destination binding changed")
             if entry["status"] == "ACKED":
                 secret = self._resolve_secret(project)
@@ -205,6 +269,7 @@ class NotificationSender:
                 expected_signature = hmac.new(secret, _canonical_json(proof), hashlib.sha256).hexdigest()
                 if not hmac.compare_digest(entry["receipt"]["signature"], expected_signature):
                     raise NotificationError("persisted receipt authentication failed")
+                _acknowledged_at(entry)
 
     def _resolve_secret(self, project):
         reference = project.get("orchestratorSecretRef")
@@ -226,13 +291,59 @@ class NotificationSender:
         except Exception:
             raise NotificationError("could not persist notification ledger") from None
 
+    def _retire_expired_acks(self, ledger, source_events, now):
+        next_ledger = json.loads(json.dumps(ledger))
+        retired = 0
+        for event_id, entry in list(next_ledger["entries"].items()):
+            if entry["status"] != "ACKED":
+                continue
+            acknowledged_at = _acknowledged_at(entry)
+            age = now - acknowledged_at
+            if age < 0:
+                raise NotificationError("retention clock precedes acknowledged timestamp")
+            if age >= ACK_RETENTION_SECONDS:
+                project = source_events[event_id][1]
+                secret = self._resolve_secret(project)
+                marker = {
+                    "eventId": event_id,
+                    "projectId": entry["projectId"],
+                    "destination": entry["destination"],
+                    "status": "RETIRED_ACK",
+                    "acknowledgedAt": acknowledged_at,
+                    "ackSignature": entry["receipt"]["signature"],
+                }
+                marker["retirementSignature"] = _retirement_signature(secret, marker)
+                next_ledger["entries"][event_id] = marker
+                retired += 1
+        return next_ledger, retired
+
+    def maintain_retention(self):
+        """Retire expired ACK details without polling or sending notifications."""
+        lock = SingleInstanceLock(self.ledger_lock_path)
+        if not lock.acquire():
+            raise NotificationError("notification ledger is busy or unavailable")
+        try:
+            registry = self.registry.load()
+            source_events = self._source(registry)
+            ledger, migrated = _read_ledger(self.ledger_path, report_migration=True)
+            self._validate_bindings(ledger, source_events)
+            now = float(self.clock())
+            if not math.isfinite(now) or now < 0:
+                raise NotificationError("invalid clock value")
+            next_ledger, retired = self._retire_expired_acks(ledger, source_events, now)
+            if next_ledger != ledger or migrated:
+                self._persist(next_ledger)
+            return {"retired": retired}
+        finally:
+            lock.release()
+
     @staticmethod
     def _counts(ledger, source_events):
         entries = ledger["entries"]
         enabled_unqueued = sum(1 for event_id, (_event, project) in source_events.items()
                                if project["enabled"] and event_id not in entries)
         pending = sum(entry["status"] == "PENDING" for entry in entries.values()) + enabled_unqueued
-        acked = sum(entry["status"] == "ACKED" for entry in entries.values())
+        acked = sum(entry["status"] in {"ACKED", "RETIRED_ACK"} for entry in entries.values())
         return {"pending": pending, "acked": acked, "queued": len(entries),
                 "total": len(entries) + enabled_unqueued}
 
@@ -275,6 +386,16 @@ class NotificationSender:
         return ack, signature
 
     def dispatch(self, *, limit=100, per_project_limit=None, project_ids=None):
+        lock = SingleInstanceLock(self.ledger_lock_path)
+        if not lock.acquire():
+            raise NotificationError("notification ledger is busy or unavailable")
+        try:
+            return self._dispatch_serialized(limit=limit, per_project_limit=per_project_limit,
+                                             project_ids=project_ids)
+        finally:
+            lock.release()
+
+    def _dispatch_serialized(self, *, limit=100, per_project_limit=None, project_ids=None):
         if type(limit) is not int or not 1 <= limit <= 100:
             raise NotificationError("dispatch limit must be between 1 and 100")
         if (per_project_limit is not None
@@ -292,7 +413,7 @@ class NotificationSender:
         else:
             selected_project_ids = None
         source_events = self._source(registry)
-        ledger = _read_ledger(self.ledger_path)
+        ledger, migrated = _read_ledger(self.ledger_path, report_migration=True)
         self._validate_bindings(ledger, source_events)
         now = float(self.clock())
         if not math.isfinite(now) or now < 0:
@@ -303,6 +424,9 @@ class NotificationSender:
         selected_per_project = {}
         next_ledger = json.loads(json.dumps(ledger))
         attempted = acked = pending = deduplicated = deferred = 0
+        # Retire before queue selection or any network effect; the persisted
+        # marker continues to prevent a newly observed delivery.
+        next_ledger, _retired = self._retire_expired_acks(ledger, source_events, now)
         for event_id in sorted(source_events):
             event, project = source_events[event_id]
             if (not project["enabled"]
@@ -318,7 +442,7 @@ class NotificationSender:
                     "lastErrorClass": None, "firstSeenAt": now, "updatedAt": now, "receipt": None,
                 }
                 next_ledger["entries"][event_id] = entry
-            if entry["status"] == "ACKED":
+            if entry["status"] in {"ACKED", "RETIRED_ACK"}:
                 deduplicated += 1
             elif entry["nextAttemptAt"] is not None and entry["nextAttemptAt"] > now:
                 deferred += 1
@@ -330,7 +454,7 @@ class NotificationSender:
                 selected_per_project[project["projectId"]] = selected_per_project.get(project["projectId"], 0) + 1
                 if len(selected) >= limit:
                     break
-        if next_ledger != ledger:
+        if next_ledger != ledger or migrated:
             self._persist(next_ledger)
             ledger = next_ledger
         for event_id, project in selected:

@@ -9,7 +9,8 @@ from pathlib import Path
 from drive_change_detector import DriveChangeDetector, FixtureProvider
 from project_folder_config import FakeDriveProvider
 from project_registry import ProjectRegistry, ProjectRegistryError
-from arm_notification import NotificationError, NotificationSender
+from arm_notification import (ACK_RETENTION_SECONDS, NotificationError, NotificationSender,
+                              _atomic_write)
 sys.path.insert(0, str(Path(__file__).parent))
 from mock_apo import SimulatedApo
 
@@ -156,6 +157,296 @@ class NotificationDeliveryTests(NotificationFixture):
         self.assertEqual((self.a.request_count, self.b.request_count), request_counts)
         self.assertEqual(self.sender().status(), {"result": "VALID", "pending": 0, "acked": 2,
                                                    "queued": 2, "total": 2})
+
+    def test_ack_details_retire_at_ninety_days_and_minimal_marker_dedupes_after_restart(self):
+        self.sender().dispatch()
+        original = json.loads(self.ledger_path.read_text(encoding="utf-8"))
+        event_ids = set(original["entries"])
+        request_counts = (self.a.request_count, self.b.request_count)
+        acked_at = max(entry["updatedAt"] for entry in original["entries"].values())
+
+        self.clock.value = acked_at + ACK_RETENTION_SECONDS - 1
+        before_boundary = self.sender().dispatch()
+        still_full = json.loads(self.ledger_path.read_text(encoding="utf-8"))
+        self.assertTrue(all(still_full["entries"][event_id]["status"] == "ACKED"
+                            for event_id in event_ids))
+        self.assertEqual(before_boundary["acked"], 2)
+
+        self.clock.value = acked_at + ACK_RETENTION_SECONDS
+        at_boundary = self.sender().dispatch()
+        retired = json.loads(self.ledger_path.read_text(encoding="utf-8"))
+        for event_id in event_ids:
+            marker = retired["entries"][event_id]
+            self.assertEqual(marker["status"], "RETIRED_ACK")
+            self.assertEqual(set(marker), {"eventId", "projectId", "destination", "status",
+                                           "acknowledgedAt", "ackSignature", "retirementSignature"})
+            self.assertNotIn("receipt", marker)
+            self.assertNotIn("payload", marker)
+        self.assertEqual(at_boundary["acked"], 2)
+        self.assertEqual(at_boundary["pending"], 0)
+
+        self.clock.value = acked_at + ACK_RETENTION_SECONDS + 1
+        after_boundary = self.sender().dispatch()
+        self.assertEqual(after_boundary["deduplicated"], 2)
+
+        fresh = self.sender()
+        self.assertEqual(fresh.status()["acked"], 2)
+        repeated = fresh.dispatch()
+        self.assertEqual(repeated["deduplicated"], 2)
+        self.assertEqual((self.a.request_count, self.b.request_count), request_counts)
+
+    def test_explicit_retention_maintenance_retires_without_dispatch_or_network(self):
+        self.sender().dispatch()
+        original = json.loads(self.ledger_path.read_text(encoding="utf-8"))
+        request_counts = (self.a.request_count, self.b.request_count)
+        self.clock.value = max(entry["updatedAt"] for entry in original["entries"].values()) + ACK_RETENTION_SECONDS
+
+        first = self.sender().maintain_retention()
+        ledger = json.loads(self.ledger_path.read_text(encoding="utf-8"))
+        self.assertEqual(first, {"retired": 2})
+        self.assertTrue(all(entry["status"] == "RETIRED_ACK" for entry in ledger["entries"].values()))
+        self.assertEqual((self.a.request_count, self.b.request_count), request_counts)
+        self.assertEqual(self.sender().maintain_retention(), {"retired": 0})
+        self.assertEqual((self.a.request_count, self.b.request_count), request_counts)
+
+    def test_explicit_maintenance_observes_inclusive_ninety_day_boundary(self):
+        self.sender().dispatch()
+        ledger = json.loads(self.ledger_path.read_text(encoding="utf-8"))
+        acked_at = max(entry["updatedAt"] for entry in ledger["entries"].values())
+
+        self.clock.value = acked_at + ACK_RETENTION_SECONDS - 1
+        self.assertEqual(self.sender().maintain_retention(), {"retired": 0})
+        self.assertTrue(all(entry["status"] == "ACKED" for entry in
+                            json.loads(self.ledger_path.read_text(encoding="utf-8"))["entries"].values()))
+        self.clock.value = acked_at + ACK_RETENTION_SECONDS
+        self.assertEqual(self.sender().maintain_retention(), {"retired": 2})
+        self.clock.value += 1
+        self.assertEqual(self.sender().maintain_retention(), {"retired": 0})
+
+    def test_explicit_maintenance_recovery_after_replace_then_error_deduplicates(self):
+        self.sender().dispatch()
+        self.clock.advance(ACK_RETENTION_SECONDS)
+        request_counts = (self.a.request_count, self.b.request_count)
+
+        def replace_then_interrupt(path, data):
+            _atomic_write(path, data)
+            raise OSError("synthetic interruption after retention replacement")
+
+        with self.assertRaises(NotificationError):
+            self.sender(writer=replace_then_interrupt).maintain_retention()
+        ledger = json.loads(self.ledger_path.read_text(encoding="utf-8"))
+        self.assertTrue(all(entry["status"] == "RETIRED_ACK" for entry in ledger["entries"].values()))
+        self.assertEqual(self.sender().maintain_retention(), {"retired": 0})
+        self.assertEqual(self.sender().dispatch()["deduplicated"], 2)
+        self.assertEqual((self.a.request_count, self.b.request_count), request_counts)
+
+    def test_explicit_maintenance_fails_closed_for_missing_or_changed_key(self):
+        self.sender().dispatch()
+        self.clock.advance(ACK_RETENTION_SECONDS)
+        before = self.ledger_path.read_bytes()
+        request_counts = (self.a.request_count, self.b.request_count)
+        for resolver in (lambda _ref: None, lambda _ref: b"different-test-key-material-32!!"):
+            sender = NotificationSender(self.registry_path, self.detector_path, self.ledger_path,
+                secret_resolver=resolver, clock=self.clock)
+            with self.assertRaises(NotificationError):
+                sender.maintain_retention()
+            self.assertEqual(self.ledger_path.read_bytes(), before)
+            self.assertEqual((self.a.request_count, self.b.request_count), request_counts)
+
+    def test_explicit_maintenance_write_failure_preserves_ack_and_pending(self):
+        self.b.drop_after_accept = 1
+        self.sender().dispatch()
+        before = self.ledger_path.read_bytes()
+        self.clock.advance(ACK_RETENTION_SECONDS + 1)
+        request_counts = (self.a.request_count, self.b.request_count)
+
+        def fail_writer(_path, _data):
+            raise OSError("synthetic maintenance write failure")
+
+        with self.assertRaises(NotificationError):
+            self.sender(writer=fail_writer).maintain_retention()
+        self.assertEqual(self.ledger_path.read_bytes(), before)
+        self.assertEqual((self.a.request_count, self.b.request_count), request_counts)
+
+    def test_explicit_maintenance_corrupt_ledger_fails_before_provider_or_receiver(self):
+        self.ledger_path.write_text("{broken", encoding="utf-8")
+        before = self.ledger_path.read_bytes()
+        request_counts = (self.a.request_count, self.b.request_count)
+        with self.assertRaises(NotificationError):
+            self.sender().maintain_retention()
+        self.assertEqual(self.ledger_path.read_bytes(), before)
+        self.assertEqual((self.a.request_count, self.b.request_count), request_counts)
+
+    def test_pending_entry_survives_retention_and_retries_same_identity_after_restart(self):
+        event = self.events["project-b"]
+        self.b.drop_after_accept = 1
+        first = self.sender().dispatch()
+        self.assertEqual(first["pending"], 1)
+        before = json.loads(self.ledger_path.read_text(encoding="utf-8"))["entries"][event["eventId"]]
+        self.assertEqual(before["status"], "PENDING")
+        self.assertIsNone(before["receipt"])
+
+        self.clock.advance(ACK_RETENTION_SECONDS + 10)
+        self.sender().dispatch(project_ids=["project-a"])
+        after_compaction = json.loads(self.ledger_path.read_text(encoding="utf-8"))["entries"][event["eventId"]]
+        self.assertEqual(after_compaction, before)
+        retired_a = json.loads(self.ledger_path.read_text(encoding="utf-8"))["entries"][
+            self.events["project-a"]["eventId"]]
+        self.assertEqual(retired_a["status"], "RETIRED_ACK")
+
+        self.clock.advance(2)
+        retry = self.sender().dispatch(project_ids=["project-b"])
+        after_retry = json.loads(self.ledger_path.read_text(encoding="utf-8"))["entries"][event["eventId"]]
+        self.assertEqual(retry["ackedThisRun"], 1)
+        self.assertEqual(after_retry["status"], "ACKED")
+        self.assertEqual(after_retry["eventId"], event["eventId"])
+        self.assertEqual(after_retry["attemptCount"], before["attemptCount"] + 1)
+        self.assertEqual(self.b.processed_count, 1)
+
+    def test_legacy_schema_one_migrates_and_preserves_old_pending_retry(self):
+        event_b = self.events["project-b"]
+        self.b.drop_after_accept = 1
+        self.sender().dispatch()
+        legacy = json.loads(self.ledger_path.read_text(encoding="utf-8"))
+        pending_before = legacy["entries"][event_b["eventId"]]
+        self.assertEqual(pending_before["status"], "PENDING")
+        legacy["schemaVersion"] = 1
+        self.ledger_path.write_text(json.dumps(legacy), encoding="utf-8")
+
+        self.clock.advance(ACK_RETENTION_SECONDS + 10)
+        migrated = self.sender().dispatch(project_ids=["project-a"])
+        persisted = json.loads(self.ledger_path.read_text(encoding="utf-8"))
+        self.assertEqual(persisted["schemaVersion"], 2)
+        self.assertEqual(persisted["entries"][event_b["eventId"]], pending_before)
+        self.assertEqual(persisted["entries"][self.events["project-a"]["eventId"]]["status"], "RETIRED_ACK")
+        self.assertEqual(migrated["pending"], 1)
+
+        retry = self.sender().dispatch(project_ids=["project-b"])
+        after_restart = json.loads(self.ledger_path.read_text(encoding="utf-8"))["entries"][event_b["eventId"]]
+        self.assertEqual(retry["ackedThisRun"], 1)
+        self.assertEqual(after_restart["eventId"], event_b["eventId"])
+        self.assertEqual(after_restart["attemptCount"], pending_before["attemptCount"] + 1)
+        self.assertEqual(self.b.processed_count, 1)
+
+    def test_invalid_ack_time_fails_closed_before_delivery_or_retirement(self):
+        self.sender().dispatch()
+        before = json.loads(self.ledger_path.read_text(encoding="utf-8"))
+        event_id = next(iter(before["entries"]))
+        before["entries"][event_id]["receipt"]["receivedAt"] = "not-a-timestamp"
+        self.ledger_path.write_text(json.dumps(before), encoding="utf-8")
+        ledger_bytes = self.ledger_path.read_bytes()
+        request_counts = (self.a.request_count, self.b.request_count)
+        with self.assertRaises(NotificationError):
+            self.sender().dispatch()
+        self.assertEqual(self.ledger_path.read_bytes(), ledger_bytes)
+        self.assertEqual((self.a.request_count, self.b.request_count), request_counts)
+
+    def test_negative_ack_time_fails_closed_without_state_change(self):
+        self.sender().dispatch()
+        ledger = json.loads(self.ledger_path.read_text(encoding="utf-8"))
+        event_id = next(iter(ledger["entries"]))
+        ledger["entries"][event_id]["updatedAt"] = -1
+        self.ledger_path.write_text(json.dumps(ledger), encoding="utf-8")
+        before = self.ledger_path.read_bytes()
+        with self.assertRaises(NotificationError):
+            self.sender().dispatch()
+        self.assertEqual(self.ledger_path.read_bytes(), before)
+
+    def test_backward_clock_does_not_retire_or_send(self):
+        self.sender().dispatch()
+        before = self.ledger_path.read_bytes()
+        counts = (self.a.request_count, self.b.request_count)
+        self.clock.value = 1
+        with self.assertRaises(NotificationError):
+            self.sender().dispatch()
+        self.assertEqual(self.ledger_path.read_bytes(), before)
+        self.assertEqual((self.a.request_count, self.b.request_count), counts)
+
+    def test_retirement_write_failure_preserves_ack_and_pending_data(self):
+        self.b.drop_after_accept = 1
+        self.sender().dispatch()
+        full_ledger = json.loads(self.ledger_path.read_text(encoding="utf-8"))
+        pending_id = self.events["project-b"]["eventId"]
+        pending_before = full_ledger["entries"][pending_id]
+        self.clock.advance(ACK_RETENTION_SECONDS + 1)
+
+        def fail_writer(_path, _data):
+            raise OSError("synthetic retirement write failure")
+
+        with self.assertRaises(NotificationError):
+            self.sender(writer=fail_writer).dispatch(project_ids=["project-a"])
+        after_failure = json.loads(self.ledger_path.read_text(encoding="utf-8"))
+        self.assertEqual(after_failure["entries"][pending_id], pending_before)
+        self.assertTrue(all(entry["status"] == "ACKED" for event_id, entry in after_failure["entries"].items()
+                            if event_id != pending_id))
+
+    def test_retirement_interruption_after_atomic_replace_recovers_as_deduped(self):
+        self.sender().dispatch()
+        self.clock.advance(ACK_RETENTION_SECONDS)
+
+        def replace_then_interrupt(path, data):
+            _atomic_write(path, data)
+            raise OSError("synthetic interruption after atomic replace")
+
+        with self.assertRaises(NotificationError):
+            self.sender(writer=replace_then_interrupt).dispatch()
+        ledger = json.loads(self.ledger_path.read_text(encoding="utf-8"))
+        self.assertTrue(all(entry["status"] == "RETIRED_ACK" for entry in ledger["entries"].values()))
+        counts = (self.a.request_count, self.b.request_count)
+        recovered = self.sender()
+        self.assertEqual(recovered.status()["acked"], 2)
+        self.assertEqual(recovered.dispatch()["deduplicated"], 2)
+        self.assertEqual((self.a.request_count, self.b.request_count), counts)
+
+    def test_competing_dispatch_fails_closed_while_ledger_lock_is_held(self):
+        from relay_userhost import SingleInstanceLock
+
+        lock = SingleInstanceLock(self.ledger_path.with_name(self.ledger_path.name + ".lock"))
+        self.assertTrue(lock.acquire())
+        try:
+            before = self.ledger_path.read_bytes() if self.ledger_path.exists() else None
+            with self.assertRaises(NotificationError):
+                self.sender().dispatch()
+            after = self.ledger_path.read_bytes() if self.ledger_path.exists() else None
+            self.assertEqual(after, before)
+            self.assertEqual(self.a.request_count + self.b.request_count, 0)
+        finally:
+            lock.release()
+
+    def test_retired_marker_tampering_fails_closed_before_any_delivery(self):
+        self.sender().dispatch()
+        self.clock.advance(ACK_RETENTION_SECONDS)
+        self.sender().dispatch()
+        ledger = json.loads(self.ledger_path.read_text(encoding="utf-8"))
+        event_id = next(iter(ledger["entries"]))
+        ledger["entries"][event_id]["retirementSignature"] = "0" * 64
+        self.ledger_path.write_text(json.dumps(ledger), encoding="utf-8")
+        before = (self.a.request_count, self.b.request_count)
+        with self.assertRaises(NotificationError):
+            self.sender().dispatch()
+        self.assertEqual((self.a.request_count, self.b.request_count), before)
+
+    def test_retired_marker_preserves_project_and_destination_binding(self):
+        self.sender().dispatch()
+        self.clock.advance(ACK_RETENTION_SECONDS)
+        self.sender().dispatch()
+        ledger = json.loads(self.ledger_path.read_text(encoding="utf-8"))
+        event_id = self.events["project-a"]["eventId"]
+        original = ledger["entries"][event_id]
+        counts = (self.a.request_count, self.b.request_count)
+
+        ledger["entries"][event_id]["projectId"] = "project-b"
+        self.ledger_path.write_text(json.dumps(ledger), encoding="utf-8")
+        with self.assertRaises(NotificationError):
+            self.sender().dispatch()
+        self.assertEqual((self.a.request_count, self.b.request_count), counts)
+
+        ledger["entries"][event_id] = original
+        ledger["entries"][event_id]["destination"] = "http://127.0.0.1:9/notify"
+        self.ledger_path.write_text(json.dumps(ledger), encoding="utf-8")
+        with self.assertRaises(NotificationError):
+            self.sender().dispatch()
+        self.assertEqual((self.a.request_count, self.b.request_count), counts)
 
     def test_timeout_after_accept_retries_same_event_after_restart_once(self):
         event = self.events["project-b"]
