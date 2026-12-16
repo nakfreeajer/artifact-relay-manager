@@ -479,9 +479,11 @@ class DashboardApp:
         host = arm_v2_userhost.status(self.config_path)
         if host.get("status") != "STOPPED":
             raise DashboardError("stop the monitor before changing project identity")
-        detector, ledger = _state_files(config)
-        if detector["events"] or ledger["entries"]:
-            raise DashboardError("project identity changes are blocked after event history exists")
+        _state_files(config)
+        sender = arm_notification.NotificationSender(
+            config.registry_path, config.detector_path, config.ledger_path,
+            secret_resolver=lambda reference: config.test_secrets[reference])
+        sender.status()
         return config
 
     def add_project(self):

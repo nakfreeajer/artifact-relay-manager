@@ -29,6 +29,7 @@ EXPECTED_ARRIVAL_EVENT_IDS = {
         "m03-d20ab0b353254edc4e31ef3b960d152713bbca5f60d0d3aac0cb12f055f1f406",
 }
 PENDING_ARRIVAL = ("project-b", "PROMPT_CHANGED", "new-prompt-b")
+PROJECT_C_KEY = b"offline-project-c-key-32-bytes!!"
 
 from arm_notification import _canonical_json, _read_ledger
 from drive_change_detector import _json_load as _read_detector_state, _validate_state as _validate_detector_state
@@ -43,6 +44,15 @@ from tests.test_arm_foreground import KEYS, folder_fixture, snapshots
 
 def _write(path: Path, value):
     path.write_text(json.dumps(value, sort_keys=True, separators=(",", ":")) + "\n", encoding="utf-8")
+
+
+def _with_project_c(snapshot, items=None):
+    result = json.loads(json.dumps(snapshot))
+    for folder_id in ("prompts-c", "reports-c"):
+        result["folders"][folder_id] = {"complete": True, "items": []}
+    if items:
+        result["folders"]["prompts-c"]["items"] = items
+    return result
 
 
 def _wait(app, predicate, timeout=20):
@@ -320,10 +330,12 @@ def _arrival_checkpoint(app, apo_a, apo_b, *, allow_pending_ack_after_drop=False
 
 
 def _edit_display_name(app, project_id, name):
-    _wait(app, lambda: app.future is None)
     _select(app, project_id)
-    _wait(app, lambda: app.future is None)
-    _select(app, project_id)
+    # A scheduled dashboard refresh can disable controls even when the latest
+    # snapshot is populated. Wait for the real widget to become actionable.
+    _wait(app, lambda: app.future is None
+          and str(app.edit_button.cget("state")) == "normal"
+          and app._selected_project() == project_id)
     app.edit_button.invoke()
     dialogs = [child for child in app.root.winfo_children()
                if child.winfo_class() == "Toplevel" and child.title() == "Edit project display name"]
@@ -437,11 +449,12 @@ def main():
 
         apo_a = stack.enter_context(SimulatedApo("project-a", KEYS["test:project-a"], root / "apo-a.json"))
         apo_b = stack.enter_context(SimulatedApo("project-b", KEYS["test:project-b"], root / "apo-b.json"))
+        apo_c = stack.enter_context(SimulatedApo("project-c", PROJECT_C_KEY, root / "apo-c.json"))
         _write(config_path, {"schemaVersion": 1, "registryPath": str(registry_path),
             "detectorStatePath": str(detector_path), "notificationLedgerPath": str(ledger_path),
             "providerFixturePath": str(worker_fixture),
             "testSecrets": {ref: base64.b64encode(key).decode("ascii")
-                            for ref, key in {**KEYS, "test:project-c": KEYS["test:project-a"]}.items()},
+                            for ref, key in {**KEYS, "test:project-c": PROJECT_C_KEY}.items()},
             "intervalSeconds": 1, "stopTimeoutSeconds": 8})
 
         app = _new_app(config_path, folder_fixture_path)
@@ -476,7 +489,7 @@ def main():
              "trashed": False, "parents": ["root-c"]},
         ])
         _write(folder_fixture_path, c_folders)
-        _add(app, "project-c", "root-c", apo_a.url)
+        _add(app, "project-c", "root-c", apo_c.url)
         registry_before_edit = ProjectRegistry(registry_path).show_folder_project("project-a")
         stale_window = DashboardApp(tk.Toplevel(app.root), config_path, folder_fixture_path)
         _wait(stale_window, lambda: stale_window.future is None)
@@ -910,11 +923,97 @@ def main():
         assert load_config(config_path).detector_path.read_bytes() == detector_after_stop
         assert load_config(config_path).ledger_path.read_bytes() == ledger_after_stop
         registry_after_stop = registry_path.read_bytes()
-        _add(app, "project-c", "root-a", apo_a.url)
-        assert registry_path.read_bytes() == registry_after_stop
-        assert "rejected" in app.notice_text.get().lower()
+        # After A/B have durable notification history, a new project is allowed
+        # only as a distinct disabled project, with all existing state preserved.
+        config = load_config(config_path)
+        detector_after_stop = config.detector_path.read_bytes()
+        ledger_after_stop = config.ledger_path.read_bytes()
+        pause_after_stop = config.pause_store.path.read_bytes()
+        registry_after_stop = registry_path.read_bytes()
+        a_events_before_c = {event["eventId"] for event in
+            _validate_detector_state(_read_detector_state(config.detector_path))["events"]
+            if event["projectId"] == "project-a"}
+        b_events_before_c = {event["eventId"] for event in
+            _validate_detector_state(_read_detector_state(config.detector_path))["events"]
+            if event["projectId"] == "project-b"}
+        apo_counts_before_c = (apo_a.request_count, apo_a.processed_count,
+                               apo_b.request_count, apo_b.processed_count,
+                               apo_c.request_count, apo_c.processed_count)
+        c_folders = folder_fixture()
+        c_folders["items"].extend([
+            {"id": "root-c", "name": "Project C", "mimeType": "application/vnd.google-apps.folder",
+             "trashed": False, "parents": []},
+            {"id": "prompts-c", "name": "Architect_Prompts", "mimeType": "application/vnd.google-apps.folder",
+             "trashed": False, "parents": ["root-c"]},
+            {"id": "reports-c", "name": "Executor_Reports", "mimeType": "application/vnd.google-apps.folder",
+             "trashed": False, "parents": ["root-c"]},
+        ])
+        _write(folder_fixture_path, c_folders)
+        _add(app, "project-c", "root-c", apo_c.url)
+        c_record = ProjectRegistry(registry_path).show_folder_project("project-c")
+        assert c_record["enabled"] is False
+        assert c_record["orchestratorEndpoint"] == apo_c.url
+        assert registry_path.read_bytes() != registry_after_stop
+        assert config.detector_path.read_bytes() == detector_after_stop
+        assert config.ledger_path.read_bytes() == ledger_after_stop
+        assert config.pause_store.path.read_bytes() == pause_after_stop
+        assert (apo_a.request_count, apo_a.processed_count, apo_b.request_count,
+                apo_b.processed_count, apo_c.request_count, apo_c.processed_count) == apo_counts_before_c
+        assert host_status(config_path)["status"] == "STOPPED"
+
+        output["addProjectAfterHistory"] = {"projectId": "project-c", "initiallyDisabled": True,
+            "existingDetectorBytesPreserved": True, "existingLedgerBytesPreserved": True,
+            "pauseStateBytesPreserved": True, "noProviderOrReceiverActivity": True,
+            "projectAEventIds": sorted(a_events_before_c), "projectBEventIds": sorted(b_events_before_c)}
+
+        output["projectEnablement"].append(_toggle(app, "project-c", True, legacy_before))
+        registry_c_enabled = ProjectRegistry(registry_path).show_folder_project("project-c")
+        assert registry_c_enabled["enabled"] is True
+        # Extend the exact last A/B fixture view (including A's later paused
+        # content version) so the C qualification cannot synthesize a revert.
+        latest_fixture = json.loads(worker_fixture.read_text(encoding="utf-8"))
+        _write(worker_fixture, _with_project_c(latest_fixture))
+        app.start_button.invoke()
+        _wait(app, lambda: app.future is None and app.latest is not None
+              and app.latest["host"].get("status") in {"RUNNING", "DEGRADED"})
+        worker_started = True
+        baseline_cycle = host_status(config_path).get("cycle", 0)
+        _wait(app, lambda: app.future is None
+              and host_status(config_path).get("cycle", 0) >= baseline_cycle + 2, timeout=10)
+        c_file = {"id": "new-prompt-c", "name": "new-prompt-c.txt", "mimeType": "text/plain",
+            "parents": ["prompts-c"], "trashed": False, "version": "1", "size": "24",
+            "modifiedTime": "2026-10-22T00:00:05Z", "md5Checksum": "e" * 32,
+            "webViewLink": "https://drive.google.com/file/d/new-prompt-c/view"}
+        _write(worker_fixture, _with_project_c(latest_fixture, [c_file]))
+        def c_event_durably_acked():
+            state = _validate_detector_state(_read_detector_state(config.detector_path))
+            event = next((item for item in state["events"]
+                          if item["projectId"] == "project-c" and item["fileId"] == "new-prompt-c"), None)
+            if event is None:
+                return False
+            entry = _read_ledger(config.ledger_path)["entries"].get(event["eventId"])
+            return bool(entry and entry["status"] == "ACKED" and entry["receipt"])
+        _wait(app, c_event_durably_acked, timeout=15)
+        c_detector = _validate_detector_state(_read_detector_state(config.detector_path))
+        c_events = [event for event in c_detector["events"] if event["projectId"] == "project-c"]
+        assert len(c_events) == 1 and c_events[0]["fileId"] == "new-prompt-c"
+        c_entry = _read_ledger(config.ledger_path)["entries"][c_events[0]["eventId"]]
+        assert c_entry["status"] == "ACKED" and c_entry["receipt"] is not None
+        assert {event["eventId"] for event in c_detector["events"] if event["projectId"] == "project-a"} == a_events_before_c
+        assert {event["eventId"] for event in c_detector["events"] if event["projectId"] == "project-b"} == b_events_before_c
+        output["projectCFirstEvent"] = {"eventId": c_events[0]["eventId"],
+            "eventType": c_events[0]["eventType"], "status": c_entry["status"],
+            "authenticatedReceiptPresent": c_entry["receipt"] is not None,
+            "projectAEventIdsPreserved": True, "projectBEventIdsPreserved": True}
+
+        app.stop_button.invoke()
+        _wait(app, lambda: app.future is None and app.latest is not None
+              and app.latest["host"].get("status") == "STOPPED", timeout=15)
+        worker_started = False
         app.close()
         app = None
+        app = _new_app(config_path, folder_fixture_path)
+        registry_after_stop = registry_path.read_bytes()
 
         # Capture the trusted final notification before the independent corruption
         # phase below. The corruption check must never be followed by a trusted
@@ -959,7 +1058,7 @@ def main():
         app.close()
         app = None
         output["outcome"] = "PASS_VISIBLE_WINDOWS_DASHBOARD_OFFLINE"
-        output["projects"] = ["project-a", "project-b"]
+        output["projects"] = ["project-a", "project-b", "project-c"]
         output["projectBNotificationEvent"] = {"eventId": pending_id,
             "finalStatus": final_b_notification["status"],
             "attemptCount": final_b_notification["attemptCount"],

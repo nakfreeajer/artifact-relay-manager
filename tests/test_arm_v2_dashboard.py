@@ -3,6 +3,7 @@ from __future__ import annotations
 import base64
 import json
 import os
+import base64
 from pathlib import Path
 import tempfile
 import time
@@ -10,11 +11,19 @@ import tkinter as tk
 import unittest
 from unittest.mock import patch
 
+from arm_foreground import ForegroundMonitor
+import arm_notification
+from arm_notification import NotificationSender
 from arm_v2_dashboard import DashboardApp, DashboardError, _loopback_endpoint, dashboard_snapshot
-from arm_v2_userhost import status as host_status
+from arm_v2_userhost import load_config, status as host_status
 from project_folder_config import FakeDriveProvider
 from project_registry import ProjectRegistry, ProjectRegistryError
-from tests.test_arm_foreground import KEYS, folder_fixture, snapshots
+from relay_userhost import SingleInstanceLock
+from tests.mock_apo import SimulatedApo
+from tests.test_arm_foreground import KEYS, SequenceProvider, folder_fixture, snapshots
+
+PROJECT_C_KEY = b"offline-project-c-key-32-bytes!!"
+PROJECT_D_KEY = b"offline-project-d-key-32-bytes!!"
 
 
 @unittest.skipUnless(os.name == "nt" and os.environ.get("LOCALAPPDATA"),
@@ -320,6 +329,165 @@ class DashboardTests(unittest.TestCase):
         self.assertTrue(self.config_path.exists())
         self.assertTrue(self.folder_fixture_path.exists())
         self.assertNotEqual(self.registry_path.read_bytes(), config_bytes)
+
+    def test_add_disabled_project_after_authenticated_ack_and_pending_history(self):
+        folders = folder_fixture()
+        for suffix in ("c", "d"):
+            root_id = f"root-{suffix}"
+            folders["items"].extend([
+                {"id": root_id, "name": f"Project {suffix.upper()}",
+                 "mimeType": "application/vnd.google-apps.folder", "trashed": False, "parents": []},
+                {"id": f"prompts-{suffix}", "name": "Architect_Prompts",
+                 "mimeType": "application/vnd.google-apps.folder", "trashed": False,
+                 "parents": [root_id]},
+                {"id": f"reports-{suffix}", "name": "Executor_Reports",
+                 "mimeType": "application/vnd.google-apps.folder", "trashed": False,
+                 "parents": [root_id]},
+            ])
+        self.folder_fixture_path.write_text(json.dumps(folders), encoding="utf-8")
+        host_config = json.loads(self.config_path.read_text(encoding="utf-8"))
+        host_config["testSecrets"].update({
+            "test:project-c": base64.b64encode(PROJECT_C_KEY).decode("ascii"),
+            "test:project-d": base64.b64encode(PROJECT_D_KEY).decode("ascii"),
+        })
+        self.config_path.write_text(json.dumps(host_config), encoding="utf-8")
+
+        with (SimulatedApo("project-a", KEYS["test:project-a"], self.root / "apo-a.json") as apo_a,
+              SimulatedApo("project-b", KEYS["test:project-b"], self.root / "apo-b.json") as apo_b,
+              SimulatedApo("project-c", PROJECT_C_KEY, self.root / "apo-c.json") as apo_c):
+            app = self.open_app()
+            self.add_through_ui("project-a", "root-a", apo_a.url)
+            self.add_through_ui("project-b", "root-b", apo_b.url)
+            for project_id in ("project-a", "project-b"):
+                app.project_table.selection_set(project_id)
+                self.tk_root.update()
+                app.enable_button.invoke()
+                self.wait_idle()
+
+            registry = ProjectRegistry(self.registry_path)
+            provider = SequenceProvider([snapshots(), snapshots(arrivals=True), snapshots(arrivals=True)])
+            monitor = ForegroundMonitor(self.registry_path, self.detector_path, self.ledger_path,
+                provider=provider, secret_resolver=KEYS.get, interval_seconds=1)
+            self.assertEqual(monitor.cycle(1)["events"], [])  # silent A/B baseline
+            provider.index = 1
+            self.assertEqual(monitor.cycle(2)["events"], [])  # first stable arrival observation
+            provider.index = 2
+            apo_b.drop_after_accept = 1
+            history_cycle = monitor.cycle(3)
+            self.assertEqual({event["projectId"] for event in history_cycle["events"]},
+                             {"project-a", "project-b"})
+            detector_before = self.detector_path.read_bytes()
+            ledger_before = self.ledger_path.read_bytes()
+            detector_module = __import__("drive_change_detector")
+            detector = detector_module._validate_state(detector_module._json_load(self.detector_path))
+            event_a = next(item for item in detector["events"] if item["projectId"] == "project-a")
+            event_b = next(item for item in detector["events"] if item["projectId"] == "project-b")
+            ledger = arm_notification._read_ledger(self.ledger_path)
+            self.assertEqual(ledger["entries"][event_a["eventId"]]["status"], "ACKED")
+            self.assertEqual(ledger["entries"][event_b["eventId"]]["status"], "PENDING")
+            self.assertEqual(ledger["entries"][event_b["eventId"]]["receipt"], None)
+            self.assertEqual((apo_a.processed_count, apo_b.processed_count), (1, 1))
+
+            config = load_config(self.config_path)
+            pause_ids = ["project-a", "project-b"]
+            worker_id = "a" * 32
+            config.pause_store.initialize(pause_ids)
+            config.pause_store.request("PAUSE_PROJECT", "project-b", pause_ids, worker_id)
+            config.pause_store.apply_pending(pause_ids, worker_id)
+            pause_before = config.pause_store.path.read_bytes()
+            project_a_before = registry.show_folder_project("project-a")
+            project_b_before = registry.show_folder_project("project-b")
+            provider_calls_before = len(provider.calls)
+            receiver_counts_before = (apo_a.request_count, apo_b.request_count, apo_c.request_count)
+            self.assertEqual(host_status(self.config_path)["status"], "STOPPED")
+
+            self.add_through_ui("project-c", "root-c", apo_c.url)
+            document = registry.load()
+            project_c = registry.show_folder_project("project-c")
+            self.assertFalse(project_c["enabled"])
+            self.assertEqual(project_c["orchestratorEndpoint"], apo_c.url)
+            self.assertEqual(registry.show_folder_project("project-a"), project_a_before)
+            self.assertEqual(registry.show_folder_project("project-b"), project_b_before)
+            configured_ids = set()
+            for item in document["folderProjects"]:
+                ids = {item["driveRootId"], item["architectPromptsFolderId"],
+                       item["executorReportsFolderId"]}
+                self.assertFalse(configured_ids & ids)
+                configured_ids.update(ids)
+            self.assertEqual(self.detector_path.read_bytes(), detector_before)
+            self.assertEqual(self.ledger_path.read_bytes(), ledger_before)
+            self.assertEqual(config.pause_store.path.read_bytes(), pause_before)
+            self.assertEqual(len(provider.calls), provider_calls_before)
+            self.assertEqual((apo_a.request_count, apo_b.request_count, apo_c.request_count),
+                             receiver_counts_before)
+            self.assertEqual(host_status(self.config_path)["status"], "STOPPED")
+            self.assertEqual(NotificationSender(self.registry_path, self.detector_path, self.ledger_path,
+                secret_resolver=lambda ref: {**KEYS, "test:project-c": PROJECT_C_KEY}[ref]).status(),
+                {"result": "VALID", "pending": 1, "acked": 1, "queued": 2, "total": 2})
+
+            # Duplicate IDs and overlapping root/child identities fail without a registry write.
+            registry_before_rejects = self.registry_path.read_bytes()
+            self.fill_project("project-a", "root-d", apo_c.url)
+            app.add_project()
+            self.assertEqual(self.registry_path.read_bytes(), registry_before_rejects)
+            self.fill_project("project-d", "root-a", apo_c.url)
+            self.app.form["promptsId"].set("prompts-a")
+            self.app.form["reportsId"].set("reports-a")
+            app.add_project()
+            self.assertEqual(self.registry_path.read_bytes(), registry_before_rejects)
+
+            # Each corrupt or stale state source blocks the add and leaves both the
+            # registry and the rejected source bytes untouched.
+            sources = ((self.detector_path, b"{broken"), (self.ledger_path, b"{broken"),
+                       (config.pause_store.path, b"{broken"), (self.registry_path, b"{broken"))
+            valid_bytes = {path: path.read_bytes() for path, _bad in sources}
+            for path, bad in sources:
+                path.write_bytes(bad)
+                registry_at_attempt = self.registry_path.read_bytes()
+                self.fill_project("project-d", "root-d", apo_c.url)
+                app.add_project()
+                self.assertEqual(self.registry_path.read_bytes(), registry_at_attempt)
+                self.assertEqual(path.read_bytes(), bad)
+                valid = valid_bytes[path]
+                if path != self.registry_path:
+                    self.registry_path.write_bytes(registry_before_rejects)
+                path.write_bytes(valid)
+                app._queue_refresh()
+                self.wait_idle()
+
+            # A competing dashboard write is serialized and cannot race the add.
+            lock = SingleInstanceLock(registry.write_lock_path)
+            self.assertTrue(lock.acquire())
+            try:
+                registry_at_race = self.registry_path.read_bytes()
+                self.fill_project("project-d", "root-d", apo_c.url)
+                app.add_project()
+                self.assertEqual(self.registry_path.read_bytes(), registry_at_race)
+            finally:
+                lock.release()
+
+            # A valid C is still refused while the shared host is running.
+            self.worker_fixture_path.write_text(json.dumps(snapshots(arrivals=True)), encoding="utf-8")
+            app.start_button.invoke()
+            deadline = time.monotonic() + 12
+            while time.monotonic() < deadline:
+                self.tk_root.update()
+                if app.future is None and app.latest and app.latest["host"]["status"] in {"RUNNING", "DEGRADED"}:
+                    break
+                time.sleep(0.02)
+            self.assertIn(app.latest["host"]["status"], {"RUNNING", "DEGRADED"})
+            registry_at_running_reject = self.registry_path.read_bytes()
+            self.fill_project("project-d", "root-d", apo_c.url)
+            app.add_project()
+            self.assertEqual(self.registry_path.read_bytes(), registry_at_running_reject)
+            app.stop_button.invoke()
+            deadline = time.monotonic() + 12
+            while time.monotonic() < deadline:
+                self.tk_root.update()
+                if app.future is None and app.latest and app.latest["host"]["status"] == "STOPPED":
+                    break
+                time.sleep(0.02)
+            self.assertEqual(host_status(self.config_path)["status"], "STOPPED")
 
 
 if __name__ == "__main__":
